@@ -85,6 +85,12 @@ jobs:
           # binary 0.15-0.85 and all MC -> 1 flash + strong model; budget share 0.95
           ESCALATE_BROAD_FROM: "2026-12-01"
           ESCALATE_BROAD_BUDGET_SHARE: "0.95"
+          # Weekly reforecasts of already-forecasted open questions (approved 2026-12-03)
+          REFORECAST_ENABLED: "1"
+          REFORECAST_AGE_DAYS: "7"
+          REFORECAST_MIN_HOURS_TO_CLOSE: "48"
+          REFORECAST_MAX_PER_RUN: "2"
+          REFORECAST_BUDGET_SHARE: "0.85"
       - name: Save cost ledger
         if: always()
         uses: actions/cache/save@v4

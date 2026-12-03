@@ -1,4 +1,5 @@
 import argparse
+import os
 import asyncio
 import contextvars
 import logging
@@ -35,6 +36,7 @@ from shrink_escalate import (
     postprocess_binary,
     register_escalate_model_pricing,
 )
+from reforecast import ReforecastConfig, budget_allows_reforecasts, select_questions
 
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
@@ -378,12 +380,31 @@ class FallTemplateBot2026(ForecastBot):
         if GeneralLlm.to_model_name(researcher) == "asknews/news-summaries":
             return question.question_text
 
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        close = getattr(question, "close_time", None)
+        resolve = getattr(question, "scheduled_resolution_time", None) or getattr(
+            question, "actual_resolution_time", None
+        )
+        def _fmt(dt):
+            if dt is None:
+                return "not stated"
+            try:
+                return dt.astimezone(timezone.utc).strftime("%Y-%m-%d") if getattr(dt, "tzinfo", None) else dt.strftime("%Y-%m-%d")
+            except Exception:
+                return str(dt)
+
         prompt = clean_indents(
             f"""
             You are an assistant to a superforecaster.
             The superforecaster will give you a question they intend to forecast on.
-            To be a great assistant, you generate a concise but detailed rundown of the most relevant news, including if the question would resolve Yes or No based on current information.
+            To be a great assistant, you generate a concise but detailed rundown of the most relevant news, including if the question would resolve Yes or No (or the current numeric value) based on current information.
             You do not produce forecasts yourself.
+
+            Today is {today} (UTC). In a short rundown, cover:
+            - News from the last 7 days, with dates.
+            - Alternative paths to Yes / a non-status-quo resolution (side cases, other triggers, unusual readings of the criteria).
+            - Why the status quo might still hold until the deadline (base rate of nothing happening).
+            - Whether the time left until close/resolution is enough, given typical timelines (e.g. a monthly release cadence vs a 4-week deadline).
 
             Question:
             {question.question_text}
@@ -392,6 +413,8 @@ class FallTemplateBot2026(ForecastBot):
             {question.resolution_criteria}
 
             {question.fine_print}
+
+            Scheduled close: {_fmt(close)}. Scheduled resolution: {_fmt(resolve)}.
             """
         )
         return prompt
@@ -431,6 +454,7 @@ class FallTemplateBot2026(ForecastBot):
             (d) A brief description of a scenario that results in a Yes outcome.
 
             You write your rationale remembering that good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time.
+            In those notes, briefly weigh any news from the last 7 days, alternative paths to Yes, reasons the status quo may hold, and whether the remaining time is enough given typical timelines.
             {self._get_conditional_disclaimer_if_necessary(question)}
 
             The last thing you write is your final answer as: "Probability: ZZ%", 0-100
@@ -503,6 +527,7 @@ class FallTemplateBot2026(ForecastBot):
 
             {self._get_conditional_disclaimer_if_necessary(question)}
             You write your rationale remembering that (1) good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time, and (2) good forecasters leave some moderate probability on most options to account for unexpected outcomes.
+            In those notes, briefly weigh any news from the last 7 days, alternative paths to Yes, reasons the status quo may hold, and whether the remaining time is enough given typical timelines.
 
             The last thing you write is your final probabilities for the N options in this order {question.options} as:
             Option_A: Probability_A
@@ -591,7 +616,7 @@ class FallTemplateBot2026(ForecastBot):
             (f) A brief description of an unexpected scenario that results in a high outcome.
 
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
+            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns. In those notes, briefly weigh any news from the last 7 days, alternative paths to Yes, reasons the status quo may hold, and whether the remaining time is enough given typical timelines.
             Outcomes beyond the question's stated range happen regularly. If your median or the most recent observed value mentioned in the research is near (within about 10% of the range) or beyond an open bound, put at least 12-15% probability beyond that bound: your Percentile 85 should then be at or above an open upper bound (or your Percentile 15 at or below an open lower bound).
 
             The last thing you write is your final answer as:
@@ -698,7 +723,7 @@ class FallTemplateBot2026(ForecastBot):
             (f) A brief description of an unexpected scenario that results in a high outcome.
 
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
+            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns. In those notes, briefly weigh any news from the last 7 days, alternative paths to Yes, reasons the status quo may hold, and whether the remaining time is enough given typical timelines.
 
             The last thing you write is your final answer as:
             "
@@ -907,45 +932,111 @@ class FallTemplateBot2026(ForecastBot):
 
 
 
-MARKET_PULSE_REFORECAST_HOURS = 71  # ~every 3 days, slightly under 72h so the 20-min cron hits on time
+MARKET_PULSE_REFORECAST_HOURS = float(os.getenv("MARKET_PULSE_REFORECAST_HOURS", "71"))
+# ~every 3 days, slightly under 72h so a frequent schedule still hits on time
+
+
+def _current_month_spend(bot: ForecastBot) -> float:
+    spent = float(getattr(bot, "_month_spend_before_run", 0.0) or 0.0)
+    mgr = getattr(bot, "_run_cost_manager", None)
+    if mgr is not None:
+        try:
+            spent += mgr.current_usage
+        except Exception:
+            pass
+    return spent
+
+
+async def _forecast_selected(bot: ForecastBot, questions: list, label: str) -> list:
+    if not questions:
+        return []
+    previous_skip = bot.skip_previously_forecasted_questions
+    # forecasting_tools drops already-forecasted questions when this flag is True.
+    bot.skip_previously_forecasted_questions = False
+    try:
+        logger.info(f"{label}: submitting {len(questions)} forecast(s)")
+        return await bot.forecast_questions(questions, return_exceptions=True)
+    finally:
+        bot.skip_previously_forecasted_questions = previous_skip
+
+
+async def forecast_tournament_with_reforecasts(
+    bot: ForecastBot, tournament_id: int | str, label: str | None = None
+) -> list:
+    """New questions first, then up to REFORECAST_MAX_PER_RUN stale ones (if enabled)."""
+    label = label or f"Tournament {tournament_id}"
+    questions = bot.metaculus_client.get_all_open_questions_from_tournament(
+        tournament_id
+    )
+    cfg = ReforecastConfig.from_env()
+    new, redo, reason = select_questions(
+        questions, cfg, _current_month_spend(bot), MONTHLY_COST_CAP_USD,
+        datetime.now(timezone.utc),
+    )
+    logger.info(f"{label}: {len(questions)} open; {reason}")
+    reports = await _forecast_selected(bot, new, f"{label} new")
+    # Re-check the cap after new questions so they keep priority.
+    if redo:
+        spent = _current_month_spend(bot)
+        if budget_allows_reforecasts(spent, MONTHLY_COST_CAP_USD, cfg):
+            reports = reports + await _forecast_selected(
+                bot, redo, f"{label} reforecast"
+            )
+        else:
+            logger.info(
+                f"{label}: reforecasts skipped after new questions "
+                f"(spend ${spent:.4f} >= {cfg.budget_share:.0%} of cap)"
+            )
+    return reports
 
 
 async def forecast_market_pulse_daily(
     bot: ForecastBot, tournament_id: int | str
 ) -> list:
     """Forecast new Market Pulse questions and re-forecast ones whose last
-    forecast of ours is older than MARKET_PULSE_REFORECAST_HOURS.
-    Questions forecast more recently (or with unknown timestamp) are skipped.
-    Only used for Market Pulse; other tournaments keep the default behavior."""
+    forecast of ours is older than MARKET_PULSE_REFORECAST_HOURS (~3 days).
+    New questions are always attempted; reforecasts respect REFORECAST_BUDGET_SHARE
+    so they do not crowd out the monthly cap. Cadence stays at ~3 days (approved
+    earlier); the 7-day rule is not applied here."""
     questions = bot.metaculus_client.get_all_open_questions_from_tournament(
         tournament_id
     )
-    cutoff = datetime.now(timezone.utc) - timedelta(
-        hours=MARKET_PULSE_REFORECAST_HOURS
+    weekly = ReforecastConfig.from_env()
+    # Market Pulse already had a ~3-day cadence; keep it even if weekly reforecasts are off.
+    cfg = ReforecastConfig(
+        enabled=True,
+        age_days=weekly.age_days,
+        min_hours_to_close=weekly.min_hours_to_close,
+        max_per_run=weekly.max_per_run,
+        budget_share=weekly.budget_share,
     )
-    due = []
-    for q in questions:
-        if not q.already_forecasted:
-            due.append(q)
-            continue
-        try:
-            last = q.timestamp_of_my_last_forecast
-        except Exception:
-            last = None
-        if last is not None and last < cutoff:
-            due.append(q)
+    now = datetime.now(timezone.utc)
+    new, redo, reason = select_questions(
+        questions,
+        cfg,
+        _current_month_spend(bot),
+        MONTHLY_COST_CAP_USD,
+        now,
+        age_days=MARKET_PULSE_REFORECAST_HOURS / 24.0,
+        min_hours_to_close=cfg.min_hours_to_close,
+        max_per_run=10_000,  # don't throttle Market Pulse's short cadence
+    )
     logger.info(
-        f"Market Pulse {tournament_id}: {len(due)} of {len(questions)} open questions due "
-        f"(new or last forecast > {MARKET_PULSE_REFORECAST_HOURS}h ago)"
+        f"Market Pulse {tournament_id}: {len(questions)} open; {reason} "
+        f"(cadence {MARKET_PULSE_REFORECAST_HOURS}h)"
     )
-    if not due:
-        return []
-    previous_skip = bot.skip_previously_forecasted_questions
-    bot.skip_previously_forecasted_questions = False
-    try:
-        return await bot.forecast_questions(due, return_exceptions=True)
-    finally:
-        bot.skip_previously_forecasted_questions = previous_skip
+    reports = await _forecast_selected(bot, new, "Market Pulse new")
+    if redo:
+        if budget_allows_reforecasts(_current_month_spend(bot), MONTHLY_COST_CAP_USD, cfg):
+            reports = reports + await _forecast_selected(
+                bot, redo, "Market Pulse reforecast"
+            )
+        else:
+            logger.info(
+                f"Market Pulse reforecasts skipped after new questions "
+                f"(spend ${_current_month_spend(bot):.4f})"
+            )
+    return reports
 
 if __name__ == "__main__":
     logging.basicConfig(
@@ -1039,6 +1130,12 @@ if __name__ == "__main__":
         f"{_se.escalate_broad_from or 'never'} -> active now: {broad_active(_se)} "
         f"(binary [{_se.escalate_broad_low},{_se.escalate_broad_high}] + all MC)"
     )
+    _rf = ReforecastConfig.from_env()
+    logger.info(
+        f"Reforecast: enabled={_rf.enabled}, age>={_rf.age_days}d, "
+        f"min hours to close={_rf.min_hours_to_close}, max per run={_rf.max_per_run}, "
+        f"budget share={_rf.budget_share:.0%} (new questions always first)"
+    )
 
     def _cap_hit_mid_run() -> bool:
         projected = spent_before + run_cost_manager.current_usage
@@ -1051,13 +1148,13 @@ if __name__ == "__main__":
 
     if run_mode == "tournament":
         seasonal_tournament_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                33121, return_exceptions=True  # Fall 2026 FutureEval
+            forecast_tournament_with_reforecasts(
+                template_bot, 33121, "FutureEval"  # Fall 2026 FutureEval
             )
         )
         minibench_reports = [] if _cap_hit_mid_run() else asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_MINIBENCH_ID, return_exceptions=True
+            forecast_tournament_with_reforecasts(
+                template_bot, client.CURRENT_MINIBENCH_ID, "MiniBench"
             )
         )
         market_pulse_reports = [] if _cap_hit_mid_run() else asyncio.run(
