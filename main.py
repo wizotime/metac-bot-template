@@ -38,6 +38,10 @@ from shrink_escalate import (
 )
 from reforecast import ReforecastConfig, budget_allows_reforecasts, select_questions
 from mc_floor import apply_mc_floor, mc_min_prob_from_env
+from closed_questions import (
+    drop_closed_question_errors,
+    install_closed_question_handling,
+)
 
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
@@ -426,6 +430,7 @@ class FallTemplateBot2026(ForecastBot):
             - Alternative paths to Yes / a non-status-quo resolution (side cases, other triggers, unusual readings of the criteria).
             - Why the status quo might still hold until the deadline (base rate of nothing happening).
             - Whether the time left until close/resolution is enough, given typical timelines (e.g. a monthly release cadence vs a 4-week deadline).
+            - Current prediction-market prices and betting odds: actively search Polymarket, Kalshi, Manifold, bookmakers, and the Metaculus community prediction (if visible). List each with its value and date, or say explicitly that none were found.
 
             Question:
             {question.question_text}
@@ -476,6 +481,7 @@ class FallTemplateBot2026(ForecastBot):
 
             You write your rationale remembering that good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time.
             In those notes, briefly weigh any news from the last 7 days, alternative paths to Yes, reasons the status quo may hold, and whether the remaining time is enough given typical timelines.
+            If the research lists liquid prediction-market prices or betting odds, use them as the starting point and deviate only for clearly named, concrete reasons; historical base rates are only a fallback when no such market exists.
             {self._get_conditional_disclaimer_if_necessary(question)}
 
             The last thing you write is your final answer as: "Probability: ZZ%", 0-100
@@ -549,6 +555,7 @@ class FallTemplateBot2026(ForecastBot):
             {self._get_conditional_disclaimer_if_necessary(question)}
             You write your rationale remembering that (1) good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time, and (2) good forecasters leave some moderate probability on most options to account for unexpected outcomes.
             In those notes, briefly weigh any news from the last 7 days, alternative paths to Yes, reasons the status quo may hold, and whether the remaining time is enough given typical timelines.
+            If the research lists liquid prediction-market prices or betting odds, use them as the starting point and deviate only for clearly named, concrete reasons; historical base rates are only a fallback when no such market exists.
 
             The last thing you write is your final probabilities for the N options in this order {question.options} as:
             Option_A: Probability_A
@@ -638,6 +645,7 @@ class FallTemplateBot2026(ForecastBot):
 
             {self._get_conditional_disclaimer_if_necessary(question)}
             You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns. In those notes, briefly weigh any news from the last 7 days, alternative paths to Yes, reasons the status quo may hold, and whether the remaining time is enough given typical timelines.
+            If the research lists liquid prediction-market prices or betting odds, use them as the starting point and deviate only for clearly named, concrete reasons; historical base rates are only a fallback when no such market exists.
             Outcomes beyond the question's stated range happen regularly. If your median or the most recent observed value mentioned in the research is near (within about 10% of the range) or beyond an open bound, put at least 12-15% probability beyond that bound: your Percentile 85 should then be at or above an open upper bound (or your Percentile 15 at or below an open lower bound).
 
             The last thing you write is your final answer as:
@@ -1139,6 +1147,7 @@ if __name__ == "__main__":
     run_cost_manager.__enter__()
     FallTemplateBot2026._month_spend_before_run = spent_before
     FallTemplateBot2026._run_cost_manager = run_cost_manager
+    install_closed_question_handling(template_bot.metaculus_client)
     _se = FallTemplateBot2026._se_cfg
     if _se.escalate_model:
         register_escalate_model_pricing(_se)
@@ -1214,6 +1223,7 @@ if __name__ == "__main__":
             f"Run cost ${run_cost:.4f}; month total now ${month_total:.4f} "
             f"of cap ${MONTHLY_COST_CAP_USD:.2f}"
         )
+    forecast_reports = drop_closed_question_errors(forecast_reports)
     template_bot.log_report_summary(forecast_reports)
     print_run_summary_banner(
         forecast_reports,
