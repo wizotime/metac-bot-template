@@ -37,6 +37,7 @@ from shrink_escalate import (
     register_escalate_model_pricing,
 )
 from reforecast import ReforecastConfig, budget_allows_reforecasts, select_questions
+from mc_floor import apply_mc_floor, mc_min_prob_from_env
 
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
@@ -329,11 +330,31 @@ class FallTemplateBot2026(ForecastBot):
             aggregated = postprocess_binary(
                 before, question.community_prediction_at_access_time, cfg
             )
-            if abs(aggregated - before) > 1e-9:
-                logger.info(
-                    f"Post-processed {question.page_url}: {before:.4f} -> {aggregated:.4f} "
-                    f"(CP={question.community_prediction_at_access_time})"
+        if isinstance(question, MultipleChoiceQuestion) and hasattr(
+            aggregated, "predicted_options"
+        ):
+            mc_floor = mc_min_prob_from_env()
+            before_mc = {o.option_name: o.probability for o in aggregated.predicted_options}
+            after_mc = apply_mc_floor(before_mc, mc_floor)
+            if any(abs(after_mc[k] - before_mc[k]) > 1e-9 for k in before_mc):
+                aggregated = aggregated.model_copy(
+                    update={
+                        "predicted_options": [
+                            o.model_copy(update={"probability": after_mc[o.option_name]})
+                            for o in aggregated.predicted_options
+                        ]
+                    }
                 )
+                logger.info(
+                    f"MC floor (MC_MIN_PROB={mc_floor}) applied to {question.page_url}: "
+                    f"{ {k: round(v, 4) for k, v in before_mc.items()} } -> "
+                    f"{ {k: round(v, 4) for k, v in after_mc.items()} }"
+                )
+        if isinstance(question, BinaryQuestion) and abs(aggregated - before) > 1e-9:
+            logger.info(
+                f"Post-processed {question.page_url}: {before:.4f} -> {aggregated:.4f} "
+                f"(CP={question.community_prediction_at_access_time})"
+            )
         return aggregated
 
     ##################################### RESEARCH #####################################
